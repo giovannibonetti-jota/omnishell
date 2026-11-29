@@ -28,6 +28,7 @@ import {
   IMAGE_WIDTHS,
 } from "./fragment.js";
 import { evaluateRole } from "./jessie.js";
+import { cellBytes, rocCell } from "./roc-cell.js";
 import { hostDomScreen } from "./host-dom.js";
 import { observeActor } from "./observe-actor.js";
 import { invokedActors } from "./invoked-actors.js";
@@ -451,7 +452,18 @@ const mintUuid = (actor) => {
 function loadModule(appBase, path, role, endowmentsMap) {
   const url = new URL(path, appBase);
   const granted = endowmentsMap[path] ?? [];
-  return screenFile(url).then((source) => evaluateRole(source, role, granted));
+  return screenFile(url).then((source) => {
+    const bytes = cellBytes(source);
+    return bytes === null ? evaluateRole(source, role, granted) : cellAs(path, role, bytes);
+  });
+}
+
+// A Roc cell (pronto's docs/roc.md) answers a handler's or a validation's one
+// argument, with its params beside it: what Jessie destructures, Roc decodes.
+async function cellAs(path, role, bytes) {
+  if (role !== "handler" && role !== "validation") throw new Error(`${path} is a Roc cell, which answers as a handler or a validation and not as a ${role}`);
+  const cell = await rocCell(bytes);
+  return ({ context, event }, params) => cell({ context, event, params });
 }
 
 export function hasOnMutation(root) {

@@ -46,6 +46,7 @@
 
 import { load as parseYaml } from "./interpreter/vendor/js-yaml.js";
 import { evaluateRole } from "./interpreter/jessie.js";
+import { cellBytes, rocCell } from "./interpreter/roc-cell.js";
 
 type Finding = { severity: string; path: string; message: string };
 
@@ -114,6 +115,9 @@ async function loadFinding(appDir: URL, job: Job, endowments: string[] = []): Pr
   }
   try {
     await evaluateRole(source, job.role, endowments);
+    // A Roc cell's Jessie body only refuses; the wasm in its header is the module.
+    const cell = cellBytes(source);
+    if (cell !== null) await rocCell(cell);
     return [];
   } catch (err) {
     return [{ severity: "error", path: job.path, message: `${job.role}: ${said(err)}` }];
