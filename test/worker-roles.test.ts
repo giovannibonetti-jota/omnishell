@@ -29,3 +29,26 @@ Deno.test('worker startup resolves Statechart and preserves role grants', async 
     await Deno.remove(root, { recursive: true })
   }
 })
+
+Deno.test('worker startup imports each Roc cell bundle compiled, and the server loader answers from it', async () => {
+  const root = await Deno.makeTempDir()
+  try {
+    await Deno.mkdir(`${root}/public/shell/handlers`, { recursive: true })
+    await Deno.writeTextFile(`${root}/public/shell/shell.json`, JSON.stringify({ routes: [{ files: { handlers: ['shell/handlers/count-step.js', 'shell/handlers/plain.js'] } }] }))
+    // A cell pronto emitted (Snapcards' count-step) and the bundle beside it.
+    const snapcards = new URL('../../snapcards/shell/handlers/', import.meta.url)
+    await Deno.copyFile(new URL('count-step.js', snapcards), `${root}/public/shell/handlers/count-step.js`)
+    await Deno.copyFile(new URL('roc-cells.wasm', snapcards), `${root}/public/shell/handlers/roc-cells.wasm`)
+    await Deno.writeTextFile(`${root}/public/shell/handlers/plain.js`, '({ context }) => context')
+    await prepareWorker(`${root}/public`, `${root}/generated`)
+    const map = await Deno.readTextFile(`${root}/generated/roc-bundles.js`)
+    assert.match(map, /"\/shell\/handlers\/roc-cells\.wasm": b0/)
+    // As the CompiledWasm rule hands it over: a module, not bytes.
+    const module = await WebAssembly.compile(await Deno.readFile(`${root}/generated/roc/shell/handlers/roc-cells.wasm`))
+    const { rocBundle } = await import('../interpreter/roc-cell.js')
+    const cells = await rocBundle(module)
+    assert.equal(cells('count-step')({ context: { items: [{ card_count: 5 }] }, event: {}, params: { delta: 3 } }), 8)
+  } finally {
+    await Deno.remove(root, { recursive: true })
+  }
+})

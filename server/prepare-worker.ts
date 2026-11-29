@@ -1,6 +1,7 @@
 import { parse } from 'npm:acorn@8.14.0'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { BUNDLE, cellName } from '../interpreter/roc-cell.js'
 
 export function roleFactory(source: string, role: string): string {
   const adapted = role === 'renderer' ? source.replace(/^[ \t]*export[ \t]+default[ \t]+/m, '') : source
@@ -35,6 +36,22 @@ export async function prepareWorker(publicDir: string, generated: string) {
   for (const table of Object.values(cfg.validations ?? {}) as Record<string, { src: string }>[]) {
     for (const spec of Object.values(table)) declarations.set('validation:' + spec.src, { name: '/' + spec.src, role: 'validation' })
   }
+  // A Roc cell's role runs in the bundle beside it, which a Worker cannot
+  // compile at run time: each one is copied here and imported compiled.
+  const bundles = new Set<string>()
+  for (const { name } of declarations.values()) {
+    if (typeof assets[name] === 'string' && cellName(assets[name]) !== null) bundles.add(path.posix.join(path.posix.dirname(name), BUNDLE))
+  }
+  const imports: string[] = []
+  const entries: string[] = []
+  for (const [i, bundle] of [...bundles].sort().entries()) {
+    const copy = path.join(generated, 'roc', ...bundle.split('/'))
+    await Deno.mkdir(path.dirname(copy), { recursive: true })
+    await Deno.copyFile(path.join(publicDir, ...bundle.split('/')), copy)
+    imports.push(`import b${i} from ${JSON.stringify('./roc' + bundle)}`)
+    entries.push(`${JSON.stringify(bundle)}: b${i}`)
+  }
+  await Deno.writeTextFile(path.join(generated, 'roc-bundles.js'), `${imports.join('\n')}\nexport default { ${entries.join(', ')} }\n`)
   const roles = [...declarations.values()].map(({ name, role }) => {
     const source = assets[name]
     if (typeof source !== 'string') throw new Error(`missing role: ${name}`)

@@ -28,7 +28,7 @@ import {
   IMAGE_WIDTHS,
 } from "./fragment.js";
 import { evaluateRole } from "./jessie.js";
-import { BUNDLE, cellName, rocBundle } from "./roc-cell.js";
+import { BUNDLE, cellName, loadBundle } from "./roc-cell.js";
 import { hostDomScreen } from "./host-dom.js";
 import { observeActor } from "./observe-actor.js";
 import { invokedActors } from "./invoked-actors.js";
@@ -470,10 +470,7 @@ const bundleOf = (url) => {
   const at = new URL(BUNDLE, url);
   const pending = bundling.get(at.href);
   if (pending !== undefined) return pending;
-  const loading = fetch(assetURL(at)).then((res) => {
-    if (!res.ok) throw new Error(`${res.status} fetching ${at}`);
-    return res.arrayBuffer();
-  }).then(rocBundle);
+  const loading = loadBundle(assetURL(at));
   bundling.set(at.href, loading);
   loading.finally(() => bundling.delete(at.href)).catch(() => {});
   return loading;
