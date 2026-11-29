@@ -59,6 +59,7 @@ import {
   selfTest as arbitrarySelfTest,
 } from "./arbitrary.ts";
 import { fuelMeter, instrument, METER, selfTest as instrumentSelfTest } from "./instrument.ts";
+import { BUNDLE, cellName, rocBundle } from "./interpreter/roc-cell.js";
 
 type Finding = { severity: string; path: string; message: string };
 type BatteryInput = { state: unknown; event: unknown };
@@ -264,9 +265,12 @@ export async function exercise(
   propertyFor: PropertyFor<BatteryInput> = (predicate) => fc.property(inputs, predicate),
   endowments: string[] = [],
   fieldsOf: (table: string) => BehaviorField[] | undefined = () => undefined,
+  bundle?: Uint8Array,
 ): Promise<Exercised> {
   const runs = options.numRuns ?? RUNS;
-  const meter = fuelMeter(options.fuelLimit ?? FUEL);
+  const cell = cellName(source);
+  const jessieMeter = fuelMeter(options.fuelLimit ?? FUEL);
+  let meter: { reset: () => void; consumed: () => number } = jessieMeter;
   const behaved = behavedShape(site.table, fieldsOf);
   const shape: Shape = role === "handler" ? (value) => handlerShape(value) ?? behaved(value) : validationShape;
   const result = (maxFuel: number, error?: string): Exercised => ({
@@ -286,11 +290,24 @@ export async function exercise(
   const params = site.params === undefined ? undefined : deepFreeze(structuredClone(site.params));
 
   let target: (...args: unknown[]) => unknown;
-  try {
+  // A Roc cell runs where production runs it, in its bundle, whose own meter
+  // charges each call afresh: its steps are wasm function entries and loop
+  // heads, not Jessie's, and it reaches nothing it could be endowed with.
+  if (cell !== null) {
+    try {
+      if (bundle === undefined) throw new Error(`${path} is a Roc cell and its ${BUNDLE} was not read`);
+      const cells = await rocBundle(bundle, options.fuelLimit ?? FUEL);
+      const run = cells(cell);
+      target = (args, params) => run({ ...(args as object), params });
+      meter = { reset: () => {}, consumed: () => cells.spent() };
+    } catch (err) {
+      return result(0, said(err));
+    }
+  } else try {
     await ensureSes();
     const granted = [...new Set(endowments)];
     const undeclared = Object.fromEntries(Object.keys(SAFE_ENDOWMENTS).filter((name) => !granted.includes(name)).map((name) => [name, `${role}: ${name} is not endowed; declare it among the module's endowments`]));
-    target = await evaluateCaged(instrument(source), { ...buildEndowments(granted), ...meter.endowments }, undeclared) as (...args: unknown[]) => unknown;
+    target = await evaluateCaged(instrument(source), { ...buildEndowments(granted), ...jessieMeter.endowments }, undeclared) as (...args: unknown[]) => unknown;
   } catch (err) {
     return result(meter.consumed(), said(err));
   }
@@ -461,8 +478,10 @@ export async function checkApp(appDir: URL, options: BatteryOptions = {}): Promi
     sites: CallSite[],
   ) => {
     let source: string;
+    let bundle: Uint8Array | undefined;
     try {
       source = await Deno.readTextFile(new URL(path, appDir));
+      if (cellName(source) !== null) bundle = await Deno.readFile(new URL(BUNDLE, new URL(path, appDir)));
     } catch (err) {
       exercised.push({ path, role, runs: 0, maxFuel: 0, error: said(err) });
       return;
@@ -502,7 +521,7 @@ export async function checkApp(appDir: URL, options: BatteryOptions = {}): Promi
         exercised.push({ path, role, table: site.table, params: site.params, runs: 0, maxFuel: 0, error: said(err) });
         continue;
       }
-      exercised.push(await exercise(path, role, source, inputs, site, options, propertyFor, shell.endowments?.[path] ?? [], (t) => schema[t]?.fields));
+      exercised.push(await exercise(path, role, source, inputs, site, options, propertyFor, shell.endowments?.[path] ?? [], (t) => schema[t]?.fields, bundle));
       const remaining = uses.get(key)! - 1;
       uses.set(key, remaining);
       if (remaining === 0) inputStreams.delete(key);
