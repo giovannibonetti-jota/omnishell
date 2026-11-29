@@ -59,6 +59,7 @@ import {
   selfTest as arbitrarySelfTest,
 } from "./arbitrary.ts";
 import { fuelMeter, instrument, METER, selfTest as instrumentSelfTest } from "./instrument.ts";
+import { BUNDLE, cellName, rocBundle } from "./interpreter/roc-cell.js";
 
 type Finding = { severity: string; path: string; message: string };
 type BatteryInput = { state: unknown; event: unknown };
@@ -76,7 +77,17 @@ export type BatteryOptions = {
   numRuns?: number;
   fuelLimit?: number;
   seed?: number;
+  /** The Jessie a Roc cell replaced, by path (`--against <git-ref>`): the cell
+   * must answer every drawn input as it does. */
+  reference?: (path: string) => Promise<string | undefined>;
 };
+
+/** An answer as both languages can state it: keys sorted, as Roc encodes a
+ * record, and a null or absent field alike, as the cell loader reads one. */
+const canonical = (value: unknown): string => JSON.stringify(value, (_, v) =>
+  v !== null && typeof v === "object" && !Array.isArray(v)
+    ? Object.fromEntries(Object.keys(v).sort().filter((k) => v[k] !== null && v[k] !== undefined).map((k) => [k, v[k]]))
+    : v);
 
 const RUNS = 100;
 // The budget answers "did this finish", not "was it quick": it has to clear the
@@ -264,9 +275,13 @@ export async function exercise(
   propertyFor: PropertyFor<BatteryInput> = (predicate) => fc.property(inputs, predicate),
   endowments: string[] = [],
   fieldsOf: (table: string) => BehaviorField[] | undefined = () => undefined,
+  bundle?: Uint8Array,
+  reference?: string,
 ): Promise<Exercised> {
   const runs = options.numRuns ?? RUNS;
-  const meter = fuelMeter(options.fuelLimit ?? FUEL);
+  const cell = cellName(source);
+  const jessieMeter = fuelMeter(options.fuelLimit ?? FUEL);
+  let meter: { reset: () => void; consumed: () => number } = jessieMeter;
   const behaved = behavedShape(site.table, fieldsOf);
   const shape: Shape = role === "handler" ? (value) => handlerShape(value) ?? behaved(value) : validationShape;
   const result = (maxFuel: number, error?: string): Exercised => ({
@@ -286,11 +301,30 @@ export async function exercise(
   const params = site.params === undefined ? undefined : deepFreeze(structuredClone(site.params));
 
   let target: (...args: unknown[]) => unknown;
-  try {
+  let replaced: ((...args: unknown[]) => unknown) | undefined;
+  // A Roc cell runs where production runs it, in its bundle, whose own meter
+  // charges each call afresh: its steps are wasm function entries and loop
+  // heads, not Jessie's, and it reaches nothing it could be endowed with.
+  if (cell !== null) {
+    try {
+      if (bundle === undefined) throw new Error(`${path} is a Roc cell and its ${BUNDLE} was not read`);
+      const cells = await rocBundle(bundle, options.fuelLimit ?? FUEL);
+      const run = cells(cell);
+      target = (args, params) => run({ ...(args as object), params });
+      meter = { reset: () => {}, consumed: () => cells.spent() };
+      if (reference !== undefined) {
+        await ensureSes();
+        const granted = [...new Set(endowments)];
+        replaced = await evaluateCaged(instrument(reference), { ...buildEndowments(granted), ...jessieMeter.endowments }, {}) as (...args: unknown[]) => unknown;
+      }
+    } catch (err) {
+      return result(0, said(err));
+    }
+  } else try {
     await ensureSes();
     const granted = [...new Set(endowments)];
     const undeclared = Object.fromEntries(Object.keys(SAFE_ENDOWMENTS).filter((name) => !granted.includes(name)).map((name) => [name, `${role}: ${name} is not endowed; declare it among the module's endowments`]));
-    target = await evaluateCaged(instrument(source), { ...buildEndowments(granted), ...meter.endowments }, undeclared) as (...args: unknown[]) => unknown;
+    target = await evaluateCaged(instrument(source), { ...buildEndowments(granted), ...jessieMeter.endowments }, undeclared) as (...args: unknown[]) => unknown;
   } catch (err) {
     return result(meter.consumed(), said(err));
   }
@@ -314,6 +348,19 @@ export async function exercise(
 
       const wrong = shape(first);
       if (wrong !== null) throw new Error(wrong);
+
+      if (replaced !== undefined) {
+        jessieMeter.reset();
+        let expected: unknown;
+        try {
+          expected = site.delay ? replaced({ context: frozenState, event: frozenEvent }) : replaced({ context: frozenState, event: frozenEvent }, params);
+        } catch (err) {
+          throw new Error(`the Jessie it replaced throws (${said(err)}) where the cell answers ${canonical(first)}`);
+        }
+        if (canonical(expected) !== canonical(first)) {
+          throw new Error(`the cell answers ${canonical(first)} where the Jessie it replaced answers ${canonical(expected)}`);
+        }
+      }
 
       meter.reset();
       const second = call(frozenState, frozenEvent);
@@ -461,8 +508,14 @@ export async function checkApp(appDir: URL, options: BatteryOptions = {}): Promi
     sites: CallSite[],
   ) => {
     let source: string;
+    let bundle: Uint8Array | undefined;
+    let reference: string | undefined;
     try {
       source = await Deno.readTextFile(new URL(path, appDir));
+      if (cellName(source) !== null) {
+        bundle = await Deno.readFile(new URL(BUNDLE, new URL(path, appDir)));
+        reference = await options.reference?.(path);
+      }
     } catch (err) {
       exercised.push({ path, role, runs: 0, maxFuel: 0, error: said(err) });
       return;
@@ -502,7 +555,7 @@ export async function checkApp(appDir: URL, options: BatteryOptions = {}): Promi
         exercised.push({ path, role, table: site.table, params: site.params, runs: 0, maxFuel: 0, error: said(err) });
         continue;
       }
-      exercised.push(await exercise(path, role, source, inputs, site, options, propertyFor, shell.endowments?.[path] ?? [], (t) => schema[t]?.fields));
+      exercised.push(await exercise(path, role, source, inputs, site, options, propertyFor, shell.endowments?.[path] ?? [], (t) => schema[t]?.fields, bundle, reference));
       const remaining = uses.get(key)! - 1;
       uses.set(key, remaining);
       if (remaining === 0) inputStreams.delete(key);
@@ -751,12 +804,19 @@ export async function run(args: string[]): Promise<void> {
     console.error(failures.length === 0 ? "check-battery self-test: passed" : `check-battery self-test: ${failures.length} failed`);
     Deno.exit(failures.length === 0 ? 0 : 1);
   }
-  const appDir = args[0];
-  if (appDir === undefined) {
-    console.error("usage: check-battery.ts <appDir> | --self-test");
+  const [appDir, flag, ref] = args;
+  if (appDir === undefined || (flag !== undefined && (flag !== "--against" || ref === undefined))) {
+    console.error("usage: check-battery.ts <appDir> [--against <git-ref>] | --self-test");
     Deno.exit(1);
   }
-  const { findings, exercised } = await checkApp(new URL(`${appDir.replace(/\/*$/, "")}/`, `file://${Deno.cwd()}/`));
+  // The module at that revision, when it was Jessie there.
+  const reference = ref === undefined ? undefined : async (path: string) => {
+    const shown = await new Deno.Command("git", { args: ["-C", appDir, "show", `${ref}:./${path}`], stdout: "piped", stderr: "null" }).output();
+    if (!shown.success) return undefined;
+    const text = new TextDecoder().decode(shown.stdout);
+    return cellName(text) === null ? text : undefined;
+  };
+  const { findings, exercised } = await checkApp(new URL(`${appDir.replace(/\/*$/, "")}/`, `file://${Deno.cwd()}/`), { reference });
   console.log(JSON.stringify(findings, null, 2));
   // What was covered, module by module, not just what was wrong: an app whose
   // handlers all survive prints the same empty findings as one whose modules
