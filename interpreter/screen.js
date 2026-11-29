@@ -191,7 +191,11 @@ export function prefetchScreen(appBase, route) {
     ...["handlers", "renderers", "adapters"].flatMap((kind) =>
       (route.files[kind] ?? []).map((path) => {
         const url = new URL(path, appBase);
-        return [url, kept.get(url.href) ?? prefetched.get(url.href) ?? fetchText(url)];
+        const pending = kept.get(url.href) ?? prefetched.get(url.href) ?? fetchText(url);
+        // A cell answers from the bundle beside it, which the mount fetches:
+        // asked for here too, so a screen reached offline has it cached.
+        pending.then((source) => cellName(source) !== null && bundleOf(url)).catch(() => {});
+        return [url, pending];
       }),
     ),
   ];
