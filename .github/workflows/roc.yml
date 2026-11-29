@@ -1,0 +1,22 @@
+# Roc cells in the terminal: the server renderer's bundles, checked against
+# Snapcards' committed cells.
+name: roc
+
+on:
+  push:
+    branches: [roc-0.1]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: omnishell }
+      - uses: actions/checkout@v4
+        with: { repository: giovannibonetti-jota/snapcards, ref: roc-0.1, path: snapcards }
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.9.7
+      - working-directory: omnishell
+        run: deno test -A --node-modules-dir=auto test/worker-roles.test.ts test/battery-against.test.ts

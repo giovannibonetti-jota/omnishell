@@ -46,6 +46,7 @@
 
 import { load as parseYaml } from "./interpreter/vendor/js-yaml.js";
 import { evaluateRole } from "./interpreter/jessie.js";
+import { BUNDLE, cellName, rocBundle } from "./interpreter/roc-cell.js";
 
 type Finding = { severity: string; path: string; message: string };
 
@@ -114,6 +115,19 @@ async function loadFinding(appDir: URL, job: Job, endowments: string[] = []): Pr
   }
   try {
     await evaluateRole(source, job.role, endowments);
+    // A Roc cell's Jessie body only refuses; the module is its entry in the
+    // directory's bundle, which must load and answer to the name.
+    const name = cellName(source);
+    if (name !== null) {
+      const cell = (await rocBundle(await Deno.readFile(new URL(BUNDLE, sourceOf(appDir, job.path)))))(name);
+      // Called with nothing, a cell refuses its input; a name the bundle does
+      // not carry is refused before any input is read.
+      try {
+        cell({});
+      } catch (err) {
+        if (said(err).includes("no Roc cell named")) throw err;
+      }
+    }
     return [];
   } catch (err) {
     return [{ severity: "error", path: job.path, message: `${job.role}: ${said(err)}` }];

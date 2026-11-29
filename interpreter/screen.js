@@ -28,6 +28,7 @@ import {
   IMAGE_WIDTHS,
 } from "./fragment.js";
 import { evaluateRole } from "./jessie.js";
+import { BUNDLE, cellName, loadBundle } from "./roc-cell.js";
 import { hostDomScreen } from "./host-dom.js";
 import { observeActor } from "./observe-actor.js";
 import { invokedActors } from "./invoked-actors.js";
@@ -190,7 +191,11 @@ export function prefetchScreen(appBase, route) {
     ...["handlers", "renderers", "adapters"].flatMap((kind) =>
       (route.files[kind] ?? []).map((path) => {
         const url = new URL(path, appBase);
-        return [url, kept.get(url.href) ?? prefetched.get(url.href) ?? fetchText(url)];
+        const pending = kept.get(url.href) ?? prefetched.get(url.href) ?? fetchText(url);
+        // A cell answers from the bundle beside it, which the mount fetches:
+        // asked for here too, so a screen reached offline has it cached.
+        pending.then((source) => cellName(source) !== null && bundleOf(url)).catch(() => {});
+        return [url, pending];
       }),
     ),
   ];
@@ -451,7 +456,32 @@ const mintUuid = (actor) => {
 function loadModule(appBase, path, role, endowmentsMap) {
   const url = new URL(path, appBase);
   const granted = endowmentsMap[path] ?? [];
-  return screenFile(url).then((source) => evaluateRole(source, role, granted));
+  return screenFile(url).then((source) => {
+    const name = cellName(source);
+    return name === null ? evaluateRole(source, role, granted) : cellAs(url, path, role, name);
+  });
+}
+
+// A directory's Roc bundle, fetched for each mount as its handlers are, so a
+// redeploy is never served from here: held only while one is in flight, which
+// is when a mount's cells all ask for it at once.
+const bundling = new Map();
+const bundleOf = (url) => {
+  const at = new URL(BUNDLE, url);
+  const pending = bundling.get(at.href);
+  if (pending !== undefined) return pending;
+  const loading = loadBundle(assetURL(at));
+  bundling.set(at.href, loading);
+  loading.finally(() => bundling.delete(at.href)).catch(() => {});
+  return loading;
+};
+
+// A Roc cell (pronto's docs/roc.md) answers a handler's or a validation's one
+// argument, with its params beside it: what Jessie destructures, Roc decodes.
+async function cellAs(url, path, role, name) {
+  if (role !== "handler" && role !== "validation") throw new Error(`${path} is a Roc cell, which answers as a handler or a validation and not as a ${role}`);
+  const cell = (await bundleOf(url))(name);
+  return ({ context, event }, params) => cell({ context, event, params });
 }
 
 export function hasOnMutation(root) {
