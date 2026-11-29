@@ -28,7 +28,7 @@ import {
   IMAGE_WIDTHS,
 } from "./fragment.js";
 import { evaluateRole } from "./jessie.js";
-import { cellBytes, rocCell } from "./roc-cell.js";
+import { BUNDLE, cellName, rocBundle } from "./roc-cell.js";
 import { hostDomScreen } from "./host-dom.js";
 import { observeActor } from "./observe-actor.js";
 import { invokedActors } from "./invoked-actors.js";
@@ -453,16 +453,33 @@ function loadModule(appBase, path, role, endowmentsMap) {
   const url = new URL(path, appBase);
   const granted = endowmentsMap[path] ?? [];
   return screenFile(url).then((source) => {
-    const bytes = cellBytes(source);
-    return bytes === null ? evaluateRole(source, role, granted) : cellAs(path, role, bytes);
+    const name = cellName(source);
+    return name === null ? evaluateRole(source, role, granted) : cellAs(url, path, role, name);
   });
 }
 
+// A directory's Roc bundle, fetched for each mount as its handlers are, so a
+// redeploy is never served from here: held only while one is in flight, which
+// is when a mount's cells all ask for it at once.
+const bundling = new Map();
+const bundleOf = (url) => {
+  const at = new URL(BUNDLE, url);
+  const pending = bundling.get(at.href);
+  if (pending !== undefined) return pending;
+  const loading = fetch(assetURL(at)).then((res) => {
+    if (!res.ok) throw new Error(`${res.status} fetching ${at}`);
+    return res.arrayBuffer();
+  }).then(rocBundle);
+  bundling.set(at.href, loading);
+  loading.finally(() => bundling.delete(at.href)).catch(() => {});
+  return loading;
+};
+
 // A Roc cell (pronto's docs/roc.md) answers a handler's or a validation's one
 // argument, with its params beside it: what Jessie destructures, Roc decodes.
-async function cellAs(path, role, bytes) {
+async function cellAs(url, path, role, name) {
   if (role !== "handler" && role !== "validation") throw new Error(`${path} is a Roc cell, which answers as a handler or a validation and not as a ${role}`);
-  const cell = await rocCell(bytes);
+  const cell = (await bundleOf(url))(name);
   return ({ context, event }, params) => cell({ context, event, params });
 }
 
